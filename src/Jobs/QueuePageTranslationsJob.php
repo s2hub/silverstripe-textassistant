@@ -3,6 +3,7 @@
 namespace S2Hub\TextAssistant\Jobs;
 
 use Exception;
+use DNADesign\Elemental\Models\BaseElement;
 use S2Hub\TextAssistant\Models\TranslationAction_ObjectQueue;
 use S2Hub\TextAssistant\Forms\BatchActions_TranslateForm;
 use SilverStripe\ORM\DataList;
@@ -13,10 +14,16 @@ use SilverStripe\ORM\Queries\SQLUpdate;
 use Symbiote\QueuedJobs\Services\QueuedJob;
 use Symbiote\QueuedJobs\Services\QueuedJobService;
 use Symbiote\QueuedJobs\Services\AbstractQueuedJob;
+use TractorCow\Fluent\Extension\FluentExtension;
 use TractorCow\Fluent\State\FluentState;
 
 class QueuePageTranslationsJob extends AbstractQueuedJob
 {
+    /**
+     * Prevent cycles in the relation graph from causing unbounded recursion.
+     * The key includes the class because IDs are only unique per table/class.
+     */
+    private $visitedObjects = [];
 
     public function getTitle()
     {
@@ -44,6 +51,8 @@ class QueuePageTranslationsJob extends AbstractQueuedJob
 
         $this->remaining = $remaining;
 
+        $this->visitedObjects = [];
+
         $this->totalSteps = count($this->remaining);
     }
 
@@ -60,11 +69,21 @@ class QueuePageTranslationsJob extends AbstractQueuedJob
 
         $item = array_shift($remaining);
 
-        FluentState::singleton()->withState(function (FluentState $state) use ($item, $remaining) {
-            $state->setLocale($this->jobData->toLocale);
+        // Cycle detection is needed for the current relation graph, but does
+        // not need to retain every object from the whole translation job.
+        $this->visitedObjects = [];
 
-            $this->queue($item);
-        });
+        try {
+            FluentState::singleton()->withState(function (FluentState $state) use ($item, $remaining) {
+                $state->setLocale($this->jobData->fromLocale);
+
+                $this->queue($item);
+            });
+        } finally {
+            // The job may be serialised between process() calls, so do not
+            // rely on the static insert buffer surviving until completion.
+            TranslationAction_ObjectQueue::insertRemains();
+        }
 
         $this->remaining = $remaining;
 
@@ -75,9 +94,9 @@ class QueuePageTranslationsJob extends AbstractQueuedJob
             return;
         }
 
-        TranslationAction_ObjectQueue::insertRemains();
         $this->queueTranslationJobs();
-
+		TranslationAction_ObjectQueue::resetQueueState();
+		
         // Queue runner will mark this job as finished
         $this->isComplete = true;
     }
@@ -115,14 +134,15 @@ class QueuePageTranslationsJob extends AbstractQueuedJob
                                 $this->queueObject($relatedObject, $group);
                             }
                         }
-
                     }
+					unset($relatedToQueue);
                 }
-                gc_collect_cycles();
+                unset($list);
             }
-            
         }
-
+        $page->destroy();
+        unset($page);
+        unset($options);
     }
 
     public function queueTranslationJobs()
@@ -135,7 +155,7 @@ class QueuePageTranslationsJob extends AbstractQueuedJob
 
         $total = $objects->count();
         $chunk_max_size = 50;
-        $parts = $total / $chunk_max_size;
+        $parts = (int) ceil($total / $chunk_max_size);
 
         for($i = 0; $i < $parts; $i++) {
             $chunk = $objects->limit($chunk_max_size, $i * $chunk_max_size);
@@ -156,39 +176,92 @@ class QueuePageTranslationsJob extends AbstractQueuedJob
                 $job->setup();
                 SQLUpdate::create("QueuedJobDescriptor", ['TotalSteps' => sizeof($job->remaining)], ['ID' => $descriptorID])->execute();
             }
+            unset($descriptorID);
+            unset($chunk);
+            unset($job);
+            unset($jobData);
         }
-
+        unset($objects);
     }
 
     public function queueObject(DataObject $object, $group)
     {
-        TranslationAction_ObjectQueue::queue($object, $group);
-
-        $translate_relation_option = Config::inst()->get(get_class($object), 'translate_relation_option');
-
-        if ($translate_relation_option !== null) {
-
-            foreach ($translate_relation_option as $relation) {
-                $type = $object->getRelationType($relation);
-
-                if (in_array($type, ['has_one', 'belongs_to'])) {
-
-                    $relationObject = $object->$relation();
-                    $this->queueObject($relationObject, $group);
-
-                } else if (in_array($type, ['has_many', 'many_many', 'belongs_many_many'])) {
-
-                    foreach ($object->$relation() as $relationObject) {
-                        $this->queueObject($relationObject, $group);
-                    }
-
-                }
-
-            }
-
+        if (!$object || !$object->exists()) {
+            return;
         }
 
-        unset($object);
-    }
+        $objectKey = get_class($object) . ':' . $object->ID;
+        if (isset($this->visitedObjects[$objectKey])) {
+            return;
+        }
+        $this->visitedObjects[$objectKey] = true;
 
+        TranslationAction_ObjectQueue::queue($object, $group);
+
+        // go through all relations and queue them as well
+        // has_one and belongs_to
+        $relations = $object->hasOne();
+        $relations = array_merge($relations, $object->belongsTo());
+        if (count($relations)) {
+            foreach ($relations as $relation => $class) {
+                if (!in_array($relation, ['Parent'])) {
+                    $relationObject = $object->$relation();
+                    if ($relationObject && $relationObject->exists()) {
+                        if (is_a($relationObject, SiteTree::class)
+                            || is_a($relationObject, BaseElement::class)
+                            || !$relationObject->hasExtension(FluentExtension::class)
+                        ) {
+                            continue;
+                        }
+                        $this->queueObject($relationObject, $group);
+                    }
+                    $relationObject->destroy();
+                    unset($relationObject);
+                }
+            }
+        }
+        // has_many and many_many
+        $relations = $object->hasMany();
+        $relations = array_merge($relations, $object->manyMany());
+        if (count($relations)) {
+            foreach ($relations as $relation => $class) {
+                if (!in_array($relation, ['VirtualPages', 'BackLinks'])) {
+                    foreach ($object->$relation() as $relationObject) {
+                        if ($relationObject && $relationObject->exists()) {
+                            if (is_a($relationObject, SiteTree::class)
+                                || is_a($relationObject, BaseElement::class)
+                                || !$relationObject->hasExtension(FluentExtension::class)
+                            ) {
+                                continue;
+                            }
+                            $this->queueObject($relationObject, $group);
+                        }
+                        $relationObject->destroy();
+                        unset($relationObject);
+                    }
+                }
+            }
+        }
+        unset($relations);
+
+        // get additional objects provided by the objects
+        if ($object->hasMethod('getAdditionalTranslationObjects')) {
+            foreach ($object->getAdditionalTranslationObjects() as $additionalObject) {
+                if (
+                    $additionalObject->exists()
+                    && !is_a($additionalObject, SiteTree::class)
+                    && !is_a($additionalObject, BaseElement::class)
+                    && $additionalObject->hasExtension(FluentExtension::class)
+                ) {
+                    $this->queueObject($additionalObject, $group);
+                }
+                $additionalObject->destroy();
+                unset($additionalObject);
+            }
+        }
+
+        $object->destroy();
+        unset($object);
+        gc_collect_cycles();
+    }
 }
